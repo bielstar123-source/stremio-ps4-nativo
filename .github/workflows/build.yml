@@ -1,6 +1,7 @@
 name: Build PS4 PKG
 
-# Baixa o codigo do port PS4 (starsitaxyz, GPL-3.0) e compila o .pkg.
+# Baixa o codigo do port PS4 (starsitaxyz, GPL-3.0), aplica correcoes e
+# otimizacoes de desempenho e compila o .pkg.
 # Para rodar: aba Actions > Build PS4 PKG > Run workflow.
 on:
   workflow_dispatch:
@@ -39,6 +40,409 @@ jobs:
               assert marker in s, f
               p.write_text(s.replace(marker, snippet + "\n" + marker, 1))
               print("patched", f)
+          PY
+
+      # Otimizacao de desempenho (FPS): nao redesenha quadros iguais, desenho
+      # de geometria mais barato, saida opcional em 720p (arquivo vazio
+      # /data/stremio/720p no PS4) e linha "perf:" no log a cada 5 s.
+      - name: Performance patch
+        run: |
+          cat > native/perf_patch.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """PS4 performance patch for the Stremio port (applied after apply_ps4_port.py).
+
+          1. Idle-frame skipping: RmlUi's draw calls are recorded first; when they are
+             identical to the last frame drawn, the whole software render + 1080p
+             window upload is skipped (a keep-alive present is still done every 50 ms
+             so system overlays/dialogs keep working).
+          2. Cheaper geometry drawing: no per-call copy of the whole vertex array; a
+             rectangle is translated in place, other triangles are drawn from a
+             3-vertex local array.
+          3. Optional 720p output: create an empty file /data/stremio/720p on the PS4
+             and the window (and so the software render + upload) is 1280x720 while the
+             UI keeps its 1920x1080 layout (SDL scales it). Falls back to 1080p if the
+             window cannot be created.
+          4. Performance line in /data/stremio/log.txt every 5 seconds.
+
+          Usage: perf_patch.py SRC_DIR
+          """
+          from __future__ import annotations
+
+          import sys
+          from pathlib import Path
+
+
+          def die(msg: str) -> None:
+              raise SystemExit(f"perf_patch.py: {msg}")
+
+
+          def rep(path: Path, old: str, new: str, label: str) -> None:
+              s = path.read_text(encoding="utf-8")
+              n = s.count(old)
+              if n != 1:
+                  die(f"{label}: marker found {n} times in {path} (expected 1)")
+              path.write_text(s.replace(old, new, 1), encoding="utf-8")
+              print(f"~ {path.name}: {label}")
+
+
+          def rep_between(path: Path, start: str, end: str, new: str, label: str) -> None:
+              s = path.read_text(encoding="utf-8")
+              if s.count(start) != 1 or s.count(end) != 1:
+                  die(f"{label}: start/end markers not unique in {path}")
+              a = s.index(start)
+              b = s.index(end)
+              if b <= a:
+                  die(f"{label}: markers out of order in {path}")
+              path.write_text(s[:a] + new + s[b:], encoding="utf-8")
+              print(f"~ {path.name}: {label}")
+
+
+          def patch_header(src: Path) -> None:
+              h = src / "src" / "render_sdl.h"
+              if "PS4_PERF_PATCH" in h.read_text(encoding="utf-8"):
+                  die("render_sdl.h already patched")
+              rep(h, "#include <string>\n", "#include <cstdint>\n#include <string>\n#include <vector>\n", "includes")
+              rep(
+                  h,
+                  """	void BeginFrame();
+
+          private:
+          	bool draw_rect(const SDL_Vertex* verts, const int* idx, SDL_Texture* tex);
+
+          	SDL_Renderer* renderer_;
+          	bool scissor_enabled_ = false;
+          	SDL_Rect scissor_{0, 0, 0, 0};
+          };""",
+                  """	void BeginFrame();
+
+          	// PS4_PERF_PATCH: idle-frame skipping. Between BeginRecord() and
+          	// EndRecord(), RmlUi's draw calls are only recorded (and hashed). EndRecord()
+          	// returns true when they differ from the last frame it reported, or when a
+          	// texture/geometry was created or released. Replay() then draws them.
+          	void BeginRecord();
+          	bool EndRecord();
+          	void Replay();
+
+          private:
+          	struct Cmd {
+          		int op;  // 0 geometry, 1 enable scissor, 2 set scissor
+          		Rml::CompiledGeometryHandle g;
+          		Rml::Vector2f t;
+          		Rml::TextureHandle tex;
+          		Rml::Rectanglei region;
+          	};
+          	void draw_geometry(Rml::CompiledGeometryHandle handle, Rml::Vector2f translation, Rml::TextureHandle texture);
+          	bool draw_rect(const SDL_Vertex* verts, const int* idx, SDL_Texture* tex, float dx, float dy);
+          	void mix(uint64_t v) {
+          		hash_ ^= v;
+          		hash_ *= 1099511628211ull;
+          	}
+
+          	SDL_Renderer* renderer_;
+          	bool scissor_enabled_ = false;
+          	SDL_Rect scissor_{0, 0, 0, 0};
+          	std::vector<Cmd> cmds_;
+          	bool record_ = false;
+          	bool resource_dirty_ = true;
+          	uint64_t hash_ = 0, last_hash_ = 0;
+          };""",
+                  "header API",
+              )
+
+
+          NEW_RENDER_GEOMETRY = r'''void RenderSDL::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::Vector2f translation, Rml::TextureHandle texture) {
+          	if (record_) {
+          		auto* g = reinterpret_cast<Geometry*>(handle);
+          		if (!g || g->indices.empty()) return;
+          		cmds_.push_back({0, handle, translation, texture, Rml::Rectanglei()});
+          		uint32_t tx, ty;
+          		memcpy(&tx, &translation.x, 4);
+          		memcpy(&ty, &translation.y, 4);
+          		mix(0x100 + g->id);
+          		mix((uint64_t(tx) << 32) | ty);
+          		mix(uint64_t(texture));
+          		return;
+          	}
+          	draw_geometry(handle, translation, texture);
+          }
+
+          void RenderSDL::draw_geometry(Rml::CompiledGeometryHandle handle, Rml::Vector2f translation, Rml::TextureHandle texture) {
+          	auto* g = reinterpret_cast<Geometry*>(handle);
+          	if (!g || g->indices.empty()) return;
+          	const SDL_Vertex* verts = g->vertices.data();
+          	// SDL's software renderer merges neighbouring triangles into rectangles
+          	// even when they aren't (RmlUi's rounded boxes are triangle fans), which
+          	// draws parts of translucent boxes twice. So rectangles are drawn here and
+          	// any other triangle goes to SDL on its own, where nothing gets merged.
+          	// The translation is applied per rectangle / per triangle: no copy of the
+          	// whole vertex array on every call.
+          	auto* tex = reinterpret_cast<SDL_Texture*>(texture);
+          	const int* idx = g->indices.data();
+          	const size_t count = g->indices.size();
+          	static const int kTri[3] = {0, 1, 2};
+          	for (size_t i = 0; i + 3 <= count;) {
+          		if (i + 6 <= count && draw_rect(verts, idx + i, tex, translation.x, translation.y)) {
+          			i += 6;
+          			continue;
+          		}
+          		SDL_Vertex tri[3];
+          		for (int k = 0; k < 3; k++) {
+          			tri[k] = verts[idx[i + k]];
+          			tri[k].position.x += translation.x;
+          			tri[k].position.y += translation.y;
+          		}
+          		SDL_RenderGeometry(renderer_, tex, tri, 3, kTri, 3);
+          		i += 3;
+          	}
+          }
+
+          '''
+
+
+          def patch_render_cpp(src: Path) -> None:
+              c = src / "src" / "render_sdl.cpp"
+              if "PS4_PERF_PATCH" in c.read_text(encoding="utf-8"):
+                  die("render_sdl.cpp already patched")
+              rep(
+                  c,
+                  "struct Geometry {\n\tstd::vector<SDL_Vertex> vertices;\n\tstd::vector<int> indices;\n};",
+                  "struct Geometry {\n\tuint64_t id = 0;  // PS4_PERF_PATCH: unique, for frame hashing\n\tstd::vector<SDL_Vertex> vertices;\n\tstd::vector<int> indices;\n};",
+                  "Geometry id",
+              )
+              rep(
+                  c,
+                  "\tauto* g = new Geometry;\n\tg->vertices.resize(vertices.size());",
+                  "\tauto* g = new Geometry;\n\tstatic uint64_t next_geometry_id = 1;\n\tg->id = next_geometry_id++;\n\tresource_dirty_ = true;\n\tg->vertices.resize(vertices.size());",
+                  "CompileGeometry id",
+              )
+              rep(
+                  c,
+                  "bool RenderSDL::draw_rect(const SDL_Vertex* verts, const int* idx, SDL_Texture* tex) {",
+                  "bool RenderSDL::draw_rect(const SDL_Vertex* verts, const int* idx, SDL_Texture* tex, float dx, float dy) {",
+                  "draw_rect signature",
+              )
+              rep(
+                  c,
+                  "\tSDL_FRect dst = {x0, y0, x1 - x0, y1 - y0};",
+                  "\tSDL_FRect dst = {x0 + dx, y0 + dy, x1 - x0, y1 - y0};",
+                  "draw_rect translation",
+              )
+              rep_between(
+                  c,
+                  "void RenderSDL::RenderGeometry(",
+                  "void RenderSDL::ReleaseGeometry(",
+                  NEW_RENDER_GEOMETRY,
+                  "RenderGeometry fast path + recording",
+              )
+              rep(
+                  c,
+                  "void RenderSDL::ReleaseGeometry(Rml::CompiledGeometryHandle handle) { delete reinterpret_cast<Geometry*>(handle); }",
+                  "void RenderSDL::ReleaseGeometry(Rml::CompiledGeometryHandle handle) {\n\tresource_dirty_ = true;\n\tdelete reinterpret_cast<Geometry*>(handle);\n}",
+                  "ReleaseGeometry dirty",
+              )
+              rep(
+                  c,
+                  "Rml::TextureHandle RenderSDL::LoadTexture(Rml::Vector2i& dimensions, const Rml::String& source) {\n",
+                  "Rml::TextureHandle RenderSDL::LoadTexture(Rml::Vector2i& dimensions, const Rml::String& source) {\n\tresource_dirty_ = true;\n",
+                  "LoadTexture dirty",
+              )
+              rep(
+                  c,
+                  "Rml::TextureHandle RenderSDL::GenerateTexture(Rml::Span<const Rml::byte> source, Rml::Vector2i dimensions) {\n",
+                  "Rml::TextureHandle RenderSDL::GenerateTexture(Rml::Span<const Rml::byte> source, Rml::Vector2i dimensions) {\n\tresource_dirty_ = true;\n",
+                  "GenerateTexture dirty",
+              )
+              rep(
+                  c,
+                  "void RenderSDL::ReleaseTexture(Rml::TextureHandle texture) {\n",
+                  "void RenderSDL::ReleaseTexture(Rml::TextureHandle texture) {\n\tresource_dirty_ = true;\n",
+                  "ReleaseTexture dirty",
+              )
+              rep(
+                  c,
+                  "void RenderSDL::EnableScissorRegion(bool enable) {\n",
+                  "void RenderSDL::EnableScissorRegion(bool enable) {\n\tif (record_) {\n\t\tcmds_.push_back({1, enable ? 1u : 0u, Rml::Vector2f(), 0, Rml::Rectanglei()});\n\t\tmix(enable ? 0x201 : 0x200);\n\t\treturn;\n\t}\n",
+                  "EnableScissorRegion record",
+              )
+              rep(
+                  c,
+                  "void RenderSDL::SetScissorRegion(Rml::Rectanglei region) {\n",
+                  "void RenderSDL::SetScissorRegion(Rml::Rectanglei region) {\n\tif (record_) {\n\t\tcmds_.push_back({2, 0, Rml::Vector2f(), 0, region});\n\t\tmix(0x300 + uint64_t(uint32_t(region.Left())));\n\t\tmix(uint64_t(uint32_t(region.Top())) << 32 | uint32_t(region.Width()));\n\t\tmix(uint64_t(uint32_t(region.Height())));\n\t\treturn;\n\t}\n",
+                  "SetScissorRegion record",
+              )
+              rep(
+                  c,
+                  "void RenderSDL::BeginFrame() {\n\tscissor_enabled_ = false;\n\tSDL_RenderSetClipRect(renderer_, nullptr);\n}\n",
+                  """void RenderSDL::BeginFrame() {
+          	scissor_enabled_ = false;
+          	SDL_RenderSetClipRect(renderer_, nullptr);
+          }
+
+          // PS4_PERF_PATCH: idle-frame skipping (see render_sdl.h).
+          void RenderSDL::BeginRecord() {
+          	cmds_.clear();
+          	record_ = true;
+          	hash_ = 1469598103934665603ull;
+          }
+
+          bool RenderSDL::EndRecord() {
+          	record_ = false;
+          	bool changed = resource_dirty_ || hash_ != last_hash_;
+          	resource_dirty_ = false;
+          	last_hash_ = hash_;
+          	return changed;
+          }
+
+          void RenderSDL::Replay() {
+          	record_ = false;
+          	for (const Cmd& c : cmds_) {
+          		switch (c.op) {
+          		case 0: draw_geometry(c.g, c.t, c.tex); break;
+          		case 1: EnableScissorRegion(c.g != 0); break;
+          		case 2: SetScissorRegion(c.region); break;
+          		default: break;
+          		}
+          	}
+          }
+          """,
+                  "BeginRecord/EndRecord/Replay",
+              )
+              # <cstring> for memcpy
+              rep(c, "#include <algorithm>\n#include <cmath>\n", "#include <algorithm>\n#include <cmath>\n#include <cstring>\n", "cstring include")
+
+
+          def patch_main(src: Path) -> None:
+              m = src / "src" / "main.cpp"
+              if "PS4_PERF_PATCH" in m.read_text(encoding="utf-8"):
+                  die("main.cpp already patched")
+              # force-redraw counter, set on any input
+              rep(
+                  m,
+                  "struct Repeat {",
+                  "static int g_force_draw = 3;  // PS4_PERF_PATCH: frames to draw regardless of the idle check\n\nstruct Repeat {",
+                  "g_force_draw",
+              )
+              rep(
+                  m,
+                  "static void press(App& app, Repeat& rep, Btn b) {\n",
+                  "static void press(App& app, Repeat& rep, Btn b) {\n\tg_force_draw = 3;\n",
+                  "press forces redraw",
+              )
+              rep(
+                  m,
+                  "\t\tSDL_Event ev;\n\t\twhile (SDL_PollEvent(&ev)) {\n\t\t\tBtn b;",
+                  "\t\tSDL_Event ev;\n\t\twhile (SDL_PollEvent(&ev)) {\n\t\t\tg_force_draw = 3;\n\t\t\tBtn b;",
+                  "events force redraw",
+              )
+              # 720p opt-in output
+              rep(
+                  m,
+                  "\tint ww = kWidth, wh = kHeight;\n",
+                  """\tint ww = kWidth, wh = kHeight;
+          #ifdef PLATFORM_PS4
+          	// PS4_PERF_PATCH: an empty file /data/stremio/720p makes the window (so the
+          	// software render and the upload to the screen) 1280x720; the UI keeps its
+          	// 1920x1080 layout and SDL scales it.
+          	if (file_exists(data + "/720p")) ww = 1280, wh = 720;
+          	dlog("perf: window %dx%d (%s)", ww, wh, ww == kWidth ? "1080p; create /data/stremio/720p for 720p" : "720p marker found");
+          #endif
+          """,
+                  "720p marker",
+              )
+              rep(
+                  m,
+                  "\tSDL_Window* window = SDL_CreateWindow(\"Stremio\", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh, wflags);\n\tif (!window) {",
+                  """\tSDL_Window* window = SDL_CreateWindow("Stremio", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh, wflags);
+          	if (!window && (ww != kWidth || wh != kHeight)) {
+          		dlog("perf: window %dx%d failed (%s); retrying at 1080p", ww, wh, SDL_GetError());
+          		ww = kWidth, wh = kHeight;
+          		window = SDL_CreateWindow("Stremio", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh, wflags);
+          	}
+          	if (!window) {""",
+                  "720p window fallback",
+              )
+              # perf counters before the loop
+              rep(
+                  m,
+                  "\tdouble last_frame = now_seconds();\n",
+                  "\tdouble last_frame = now_seconds();\n\tdouble last_present = 0, perf_t0 = now_seconds(), perf_render_ms = 0;\n\tint perf_drawn = 0, perf_skipped = 0;\n",
+                  "perf counters",
+              )
+              rep(
+                  m,
+                  """		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+          		SDL_RenderClear(renderer);
+          		app.render_video();
+          		render.BeginFrame();
+          		ctx->Render();
+          		SDL_RenderPresent(renderer);
+          		if (surface_renderer) SDL_UpdateWindowSurface(window);
+          """,
+                  """		// PS4_PERF_PATCH: record RmlUi's draw calls first; draw (and present a
+          		// whole new picture) only when they changed, a video is on screen or
+          		// there was input. Otherwise only keep flipping every 50 ms so system
+          		// overlays and dialogs keep working.
+          		const bool video_on = app.watching();
+          		render.BeginRecord();
+          		ctx->Render();
+          		const bool changed = render.EndRecord();
+          		const double t_draw = now_seconds();
+          		if (changed || video_on || g_force_draw > 0) {
+          			if (g_force_draw > 0) g_force_draw--;
+          			SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+          			SDL_RenderClear(renderer);
+          			app.render_video();
+          			render.BeginFrame();
+          			render.Replay();
+          			SDL_RenderPresent(renderer);
+          			if (surface_renderer) SDL_UpdateWindowSurface(window);
+          			last_present = now_seconds();
+          			perf_drawn++;
+          			perf_render_ms += (last_present - t_draw) * 1000.0;
+          		} else {
+          			perf_skipped++;
+          			if (t_draw - last_present > 0.05) {
+          				SDL_RenderPresent(renderer);
+          				if (surface_renderer) SDL_UpdateWindowSurface(window);
+          				last_present = now_seconds();
+          			}
+          		}
+          		if (t_draw - perf_t0 >= 5.0) {
+          			dlog("perf: %d frames drawn (avg %.1f ms to render+present), %d skipped as unchanged, in %.1f s", perf_drawn,
+          			     perf_drawn ? perf_render_ms / perf_drawn : 0.0, perf_skipped, t_draw - perf_t0);
+          			perf_t0 = t_draw;
+          			perf_drawn = perf_skipped = 0;
+          			perf_render_ms = 0;
+          		}
+          """,
+                  "idle skip loop",
+              )
+
+
+          def main() -> None:
+              if len(sys.argv) != 2:
+                  die("usage: perf_patch.py SRC_DIR")
+              src = Path(sys.argv[1])
+              for f in ("src/render_sdl.h", "src/render_sdl.cpp", "src/main.cpp"):
+                  if not (src / f).is_file():
+                      die(f"missing {src / f}")
+              patch_header(src)
+              patch_render_cpp(src)
+              patch_main(src)
+              print("\nPS4 performance patch applied.")
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("build.sh")
+          s = p.read_text()
+          old = 'python3 "$ROOT/native/apply_ps4_port.py" "$SRC"\n'
+          assert s.count(old) == 1, "marker de build.sh nao encontrado"
+          p.write_text(s.replace(old, old + 'python3 "$ROOT/native/perf_patch.py" "$SRC"\n', 1))
+          print("build.sh: perf_patch.py sera aplicado")
           PY
 
       - name: Build
