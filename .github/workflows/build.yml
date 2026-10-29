@@ -110,12 +110,20 @@ jobs:
           	// Draws the recorded calls (inside the clip set by BeginDraw).
           	void Replay();
 
+          	// Why pictures were drawn whole (to the log, then reset).
+          	struct Diag {
+          		int forced = 0, big = 0, closure = 0, partial = 0, n = 0;
+          		double changed = 0, total = 0, union_pct = 0;
+          	};
+          	Diag diag;
+
           private:
           	struct Cmd {
           		uint64_t id = 0;
           		Rml::CompiledGeometryHandle g = 0;  // valid only until the next frame
           		Rml::Vector2f t;
           		Rml::TextureHandle tex = 0;
+          		uint64_t tex_id = 0;
           		bool sc_on = false;
           		SDL_Rect sc{0, 0, 0, 0};
           		SDL_Rect bbox{0, 0, 0, 0};  // what it can touch, within its scissor
@@ -137,7 +145,6 @@ jobs:
           	SDL_Rect rec_sc_{0, 0, 0, 0};
           	bool force_full_ = true;
           	bool damage_tracking_ = true;
-          	bool tex_created_ = false, tex_released_ = false;
           	bool have_dirty_ = false, clip_empty_ = false;
           	SDL_Rect dirty_{0, 0, 0, 0};
           	double out_scale_ = 1.0;
@@ -163,6 +170,7 @@ jobs:
           #include <cmath>
           #include <cstring>
           #include <functional>
+          #include <unordered_map>
           #include <unordered_set>
           #include <vector>
 
@@ -180,6 +188,10 @@ jobs:
 
           // Textures without a single transparent pixel: drawn as a copy, not a blend.
           std::unordered_set<SDL_Texture*> g_opaque;
+          // A number per texture that is never reused (an address can be): the draw calls
+          // of two frames are compared by it.
+          std::unordered_map<SDL_Texture*, uint64_t> g_serial;
+          uint64_t g_next_serial = 1;
 
           inline SDL_Color unpremultiply(const Rml::ColourbPremultiplied& c) {
           	SDL_Color out;
@@ -211,6 +223,7 @@ jobs:
           			break;
           		}
           	if (opaque) g_opaque.insert(t);
+          	g_serial[t] = g_next_serial++;
           	return t;
           }
 
@@ -366,6 +379,10 @@ jobs:
           	c.g = handle;
           	c.t = translation;
           	c.tex = texture;
+          	if (texture) {
+          		auto it = g_serial.find(reinterpret_cast<SDL_Texture*>(texture));
+          		c.tex_id = it != g_serial.end() ? it->second : 0;
+          	}
           	if (!record_) {  // immediate drawing
           		c.sc_on = scissor_enabled_;
           		c.sc = scissor_;
@@ -456,7 +473,6 @@ jobs:
           	}
           	SDL_Texture* t = make_texture(renderer_, px.data(), tw, th);
           	if (!t) return 0;
-          	tex_created_ = true;
           	dimensions = {w, h};  // the layout sees the image's own size
           	return reinterpret_cast<Rml::TextureHandle>(t);
           }
@@ -472,7 +488,6 @@ jobs:
           		px[i + 2] = (unsigned char)std::min(255u, px[i + 2] * 255u / a);
           	}
           	SDL_Texture* t = make_texture(renderer_, px.data(), dimensions.x, dimensions.y);
-          	if (t) tex_created_ = true;
           	return reinterpret_cast<Rml::TextureHandle>(t);
           }
 
@@ -480,7 +495,7 @@ jobs:
           	if (!texture) return;
           	auto* t = reinterpret_cast<SDL_Texture*>(texture);
           	g_opaque.erase(t);
-          	tex_released_ = true;
+          	g_serial.erase(t);
           	SDL_DestroyTexture(t);
           }
 
@@ -555,7 +570,7 @@ jobs:
           // Recording, comparing and replaying a frame's draw calls.
 
           bool RenderSDL::same(const Cmd& a, const Cmd& b) {
-          	return a.id == b.id && a.t.x == b.t.x && a.t.y == b.t.y && a.tex == b.tex && a.sc_on == b.sc_on &&
+          	return a.id == b.id && a.t.x == b.t.x && a.t.y == b.t.y && a.tex_id == b.tex_id && a.sc_on == b.sc_on &&
           	       (!a.sc_on || rect_eq(a.sc, b.sc));
           }
 
@@ -572,18 +587,17 @@ jobs:
           	const SDL_Rect screen = {0, 0, screen_w, screen_h};
           	*dirty = screen;
           	*full = true;
-          	// A texture freed and another made in the same interval can sit at the same
-          	// address: then the draw calls can't tell what changed.
-          	const bool hazard = tex_created_ && tex_released_;
-          	tex_created_ = tex_released_ = false;
-          	const bool force = force_full_ || hazard || !damage_tracking_;
+          	const bool force = force_full_ || !damage_tracking_;
           	force_full_ = false;
 
           	const size_t n = prev_.size(), m = cmds_.size();
           	size_t p = 0;
           	while (p < n && p < m && same(prev_[p], cmds_[p])) p++;
           	if (!force && p == n && p == m) return false;  // the same picture
-          	if (force) return true;
+          	if (force) {
+          		diag.forced++;
+          		return true;
+          	}
 
           	size_t s = 0;
           	while (s < n - p && s < m - p && same(prev_[n - 1 - s], cmds_[m - 1 - s])) s++;
@@ -605,6 +619,10 @@ jobs:
           	if (!any) return false;  // changed calls that draw nothing
           	SDL_Rect c;
           	if (!SDL_IntersectRect(&u, &screen, &c)) return false;
+          	diag.changed += double((n - p - s) + (m - p - s));
+          	diag.total += double(m);
+          	diag.union_pct += 100.0 * double(c.w) * c.h / (double(screen_w) * screen_h);
+          	diag.n++;
           	// SDL's software renderer recomputes the source rectangle of a stretched
           	// image when the clip cuts it, so such an image would come out slightly
           	// different at the edge of the redrawn area. Images are therefore redrawn
@@ -630,9 +648,16 @@ jobs:
           			}
           		}
           		if (!grew) break;
-          		if (round >= 6) return true;  // keeps growing: draw it all
+          		if (round >= 6) {  // keeps growing: draw it all
+          			diag.closure++;
+          			return true;
+          		}
           	}
-          	if (int64_t(c.w) * c.h * 100 > int64_t(screen_w) * screen_h * 55) return true;  // most of it: all of it
+          	if (int64_t(c.w) * c.h * 100 > int64_t(screen_w) * screen_h * 55) {  // most of it: all of it
+          		diag.big++;
+          		return true;
+          	}
+          	diag.partial++;
           	*full = false;
           	*dirty = c;
           	return true;
@@ -815,7 +840,7 @@ jobs:
               uploaded to the GPU (SDL_UpdateWindowSurfaceRects), when it is a small part.
            3. Opaque images are copied instead of blended; the big gradient images are
               made at the size they are drawn at; at 720p all images are made at 720p size.
-           4. Optional 720p output: empty file /data/stremio/720p.
+           4. 720p window by default; empty file /data/stremio/1080p for 1080p.
               /data/stremio/fullredraw turns damage tracking off, /data/stremio/nobench
               skips the start-up benchmark.
            5. Timings in /data/stremio/log.txt (start-up benchmark + a line every 5 s).
@@ -872,11 +897,12 @@ jobs:
               rep(m, "\tint ww = kWidth, wh = kHeight;\n",
                   """\tint ww = kWidth, wh = kHeight;
           #ifdef PLATFORM_PS4
-          	// PS4_PERF_PATCH: an empty file /data/stremio/720p makes the window (so the
-          	// software render and the upload to the screen) 1280x720; the UI keeps its
-          	// 1920x1080 layout and SDL scales it.
-          	if (file_exists(data + "/720p")) ww = 1280, wh = 720;
-          	dlog("perf: window %dx%d (%s)", ww, wh, ww == kWidth ? "1080p; create /data/stremio/720p for 720p" : "720p marker found");
+          	// PS4_PERF_PATCH: the window (so the software render and the upload to the
+          	// screen) is 1280x720 by default, 2.25x cheaper than 1080p; the UI keeps its
+          	// 1920x1080 layout and SDL scales it. An empty file /data/stremio/1080p
+          	// brings back the 1080p window.
+          	if (!file_exists(data + "/1080p")) ww = 1280, wh = 720;
+          	dlog("perf: window %dx%d (%s)", ww, wh, ww == kWidth ? "1080p marker found" : "720p; create /data/stremio/1080p for 1080p");
           #endif
           """, "720p marker")
               rep(m, "\tSDL_Window* window = SDL_CreateWindow(\"Stremio\", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh, wflags);\n\tif (!window) {",
@@ -904,7 +930,7 @@ jobs:
           #endif
           """, "renderer setup")
               rep(m, "\tdouble last_frame = now_seconds();\n",
-                  "\tdouble last_frame = now_seconds();\n\tdouble last_present = 0, perf_t0 = now_seconds(), perf_rec_ms = 0, perf_draw_ms = 0, perf_up_ms = 0, perf_area = 0;\n\tint perf_drawn = 0, perf_skipped = 0, perf_partial = 0;\n\tbool was_video = false;\n",
+                  "\tdouble last_frame = now_seconds();\n\tdouble last_present = 0, perf_t0 = now_seconds(), perf_rec_ms = 0, perf_upd_ms = 0, perf_draw_ms = 0, perf_up_ms = 0, perf_area = 0;\n\tint perf_drawn = 0, perf_skipped = 0, perf_partial = 0, perf_loops = 0;\n\tbool was_video = false;\n",
                   "perf counters")
               rep(m, """		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
           		SDL_RenderClear(renderer);
@@ -918,6 +944,7 @@ jobs:
           		// only a 1x1 upload every 50 ms keeps system overlays/dialogs working.
           		const bool video_on = app.watching();
           		const double t0 = now_seconds();
+          		perf_upd_ms += (t0 - now) * 1000.0;
           		if (video_on || was_video || g_force_draw > 0 || !soft_present) render.Invalidate();
           		was_video = video_on;
           		if (g_force_draw > 0) g_force_draw--;
@@ -964,10 +991,21 @@ jobs:
           				last_present = now_seconds();
           			}
           		}
+          		perf_loops++;
           		if (t1 - perf_t0 >= 5.0) {
           			const int n = perf_drawn ? perf_drawn : 1;
-          			dlog("perf: %d drawn (%d partial), %d skipped in %.1f s | per drawn frame: compare %.1f ms, draw %.1f ms, upload %.1f ms, area %.0f%%",
-          			     perf_drawn, perf_partial, perf_skipped, t1 - perf_t0, perf_rec_ms / n, perf_draw_ms / n, perf_up_ms / n, perf_area / n);
+          			dlog("perf: %d drawn (%d partial), %d skipped in %.1f s | per drawn frame: record %.1f ms, draw %.1f ms, upload %.1f ms, area %.0f%% | update %.1f ms per loop",
+          			     perf_drawn, perf_partial, perf_skipped, t1 - perf_t0, perf_rec_ms / n, perf_draw_ms / n, perf_up_ms / n, perf_area / n,
+          			     perf_upd_ms / std::max(1, perf_loops));
+          			{
+          				const RenderSDL::Diag& d = render.diag;
+          				const int dn = d.n ? d.n : 1;
+          				dlog("perf: whole because: forced %d, big area %d, grew %d | partial %d | changed calls avg %.0f of %.0f, changed area avg %.0f%%",
+          				     d.forced, d.big, d.closure, d.partial, d.changed / dn, d.total / dn, d.union_pct / dn);
+          				render.diag = RenderSDL::Diag();
+          			}
+          			perf_loops = 0;
+          			perf_upd_ms = 0;
           			perf_t0 = t1;
           			perf_drawn = perf_skipped = perf_partial = 0;
           			perf_rec_ms = perf_draw_ms = perf_up_ms = perf_area = 0;
