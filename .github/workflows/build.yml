@@ -42,34 +42,796 @@ jobs:
               print("patched", f)
           PY
 
-      # Otimizacao de desempenho (FPS): nao redesenha quadros iguais, desenho
-      # de geometria mais barato, saida opcional em 720p (arquivo vazio
-      # /data/stremio/720p no PS4) e linha "perf:" no log a cada 5 s.
+      # Otimizacao de desempenho (FPS) v2: nao redesenha quadros iguais,
+      # redesenha e envia a tela so a regiao que mudou, copia imagens opacas
+      # sem mistura, saida opcional em 720p (arquivo vazio /data/stremio/720p
+      # no PS4), benchmark no inicio e linhas "perf:" no log a cada 5 s.
       - name: Performance patch
         run: |
-          cat > native/perf_patch.py <<'PYEOF'
+          mkdir -p native/perf_files
+          cat > native/perf_files/render_sdl.h <<'EOF_H'
+          #pragma once
+
+          #include <RmlUi/Core/RenderInterface.h>
+          #include <RmlUi/Core/SystemInterface.h>
+          #include <SDL.h>
+
+          #include <cstdint>
+          #include <string>
+          #include <vector>
+
+          // RmlUi on SDL_Renderer (the PS5 SDL port renders in software).
+          //
+          // RmlUi 6 hands over premultiplied colours and textures, but the software
+          // renderer only has the straight-alpha SDL_BLENDMODE_BLEND, so everything is
+          // converted back to straight alpha on the way in.
+          //
+          // PS4_PERF_PATCH: the PS4 draws this in software and uploads the whole 1080p
+          // window to the GPU on every present, which cost 80-200 ms per frame. So:
+          //  - RmlUi's draw calls are recorded first (BeginRecord ... EndRecord) and
+          //    compared with the last picture drawn: an identical picture costs nothing;
+          //  - only the area that changed is cleared, redrawn and uploaded (damage
+          //    tracking), when it is a small part of the screen;
+          //  - opaque images are copied instead of blended;
+          //  - the few big gradient images are made at the size they are drawn at.
+          class RenderSDL : public Rml::RenderInterface {
+          public:
+          	explicit RenderSDL(SDL_Renderer* renderer) : renderer_(renderer) {}
+
+          	Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
+          	                                            Rml::Span<const int> indices) override;
+          	void RenderGeometry(Rml::CompiledGeometryHandle geometry, Rml::Vector2f translation,
+          	                    Rml::TextureHandle texture) override;
+          	void ReleaseGeometry(Rml::CompiledGeometryHandle geometry) override;
+
+          	Rml::TextureHandle LoadTexture(Rml::Vector2i& dimensions, const Rml::String& source) override;
+          	Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte> source, Rml::Vector2i dimensions) override;
+          	void ReleaseTexture(Rml::TextureHandle texture) override;
+
+          	void EnableScissorRegion(bool enable) override;
+          	void SetScissorRegion(Rml::Rectanglei region) override;
+
+          	// Physical window pixels per logical pixel (1 at 1080p, 2/3 at 720p).
+          	// Images loaded afterwards are made at that scale, so they are copied 1:1.
+          	void SetOutputScale(double scale) { out_scale_ = scale; }
+          	// Damage tracking off: every changed picture is drawn and uploaded whole.
+          	void SetDamageTracking(bool on) { damage_tracking_ = on; }
+
+          	// Between BeginRecord() and EndRecord(), ctx->Render() only records.
+          	void BeginRecord();
+          	// False: the picture is identical to the one on screen, draw nothing.
+          	// True: *dirty (logical pixels) is what to redraw; *full says it is all of it.
+          	bool EndRecord(int screen_w, int screen_h, bool* full, SDL_Rect* dirty);
+          	// The screen no longer matches the recorded draw calls (a video was drawn,
+          	// a system dialog was over it): the next picture is drawn whole.
+          	void Invalidate() { force_full_ = true; }
+          	// Starts drawing a picture: clips to `dirty` (nullptr: all) and clears it.
+          	void BeginDraw(const SDL_Rect* dirty);
+          	// Draws the recorded calls (inside the clip set by BeginDraw).
+          	void Replay();
+
+          private:
+          	struct Cmd {
+          		uint64_t id = 0;
+          		Rml::CompiledGeometryHandle g = 0;  // valid only until the next frame
+          		Rml::Vector2f t;
+          		Rml::TextureHandle tex = 0;
+          		bool sc_on = false;
+          		SDL_Rect sc{0, 0, 0, 0};
+          		SDL_Rect bbox{0, 0, 0, 0};  // what it can touch, within its scissor
+          	};
+          	static bool same(const Cmd& a, const Cmd& b);
+          	void draw_geometry(const Cmd& c);
+          	bool draw_rect(const SDL_Vertex* verts, const int* idx, SDL_Texture* tex, float dx, float dy);
+          	void apply_clip();
+          	void set_clip(const SDL_Rect* r);
+          	SDL_Rect to_output(const SDL_Rect& r) const;
+
+          	SDL_Renderer* renderer_;
+          	bool scissor_enabled_ = false;
+          	SDL_Rect scissor_{0, 0, 0, 0};
+
+          	std::vector<Cmd> cmds_, prev_;
+          	bool record_ = false;
+          	bool rec_sc_on_ = false;
+          	SDL_Rect rec_sc_{0, 0, 0, 0};
+          	bool force_full_ = true;
+          	bool damage_tracking_ = true;
+          	bool tex_created_ = false, tex_released_ = false;
+          	bool have_dirty_ = false, clip_empty_ = false;
+          	SDL_Rect dirty_{0, 0, 0, 0};
+          	double out_scale_ = 1.0;
+          };
+
+          // A few timings of the SDL software renderer on this machine, to the log.
+          void perf_bench(SDL_Renderer* renderer, SDL_Window* window);
+
+          class SystemSDL : public Rml::SystemInterface {
+          public:
+          	double GetElapsedTime() override;
+          	bool LogMessage(Rml::Log::Type type, const Rml::String& message) override;
+          	// Absolute paths (artwork in the cache) are used as they are.
+          	void JoinPath(Rml::String& translated_path, const Rml::String& document_path, const Rml::String& path) override;
+          };
+          EOF_H
+          cat > native/perf_files/render_sdl.cpp <<'EOF_CPP'
+          #include "render_sdl.h"
+
+          #include <RmlUi/Core/Log.h>
+
+          #include <algorithm>
+          #include <cmath>
+          #include <cstring>
+          #include <functional>
+          #include <unordered_set>
+          #include <vector>
+
+          #include "artcache.h"
+          #include "util.h"
+
+          namespace {
+
+          struct Geometry {
+          	uint64_t id = 0;  // unique: the draw calls of a frame are compared by it
+          	std::vector<SDL_Vertex> vertices;
+          	std::vector<int> indices;
+          	float minx = 0, miny = 0, maxx = 0, maxy = 0;
+          };
+
+          // Textures without a single transparent pixel: drawn as a copy, not a blend.
+          std::unordered_set<SDL_Texture*> g_opaque;
+
+          inline SDL_Color unpremultiply(const Rml::ColourbPremultiplied& c) {
+          	SDL_Color out;
+          	out.a = c.alpha;
+          	if (c.alpha == 0) {
+          		out.r = out.g = out.b = 0;
+          	} else if (c.alpha == 255) {
+          		out.r = c.red, out.g = c.green, out.b = c.blue;
+          	} else {
+          		out.r = Uint8(std::min(255, c.red * 255 / c.alpha));
+          		out.g = Uint8(std::min(255, c.green * 255 / c.alpha));
+          		out.b = Uint8(std::min(255, c.blue * 255 / c.alpha));
+          	}
+          	return out;
+          }
+
+          SDL_Texture* make_texture(SDL_Renderer* r, const unsigned char* rgba, int w, int h) {
+          	SDL_Texture* t = SDL_CreateTexture(r, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, w, h);
+          	if (!t) {
+          		dlog("SDL_CreateTexture %dx%d: %s", w, h, SDL_GetError());
+          		return nullptr;
+          	}
+          	SDL_UpdateTexture(t, nullptr, rgba, w * 4);
+          	SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+          	bool opaque = true;
+          	for (size_t i = 3, n = size_t(w) * h * 4; i < n; i += 4)
+          		if (rgba[i] != 255) {
+          			opaque = false;
+          			break;
+          		}
+          	if (opaque) g_opaque.insert(t);
+          	return t;
+          }
+
+          // Bilinear resize of straight-alpha RGBA, once, when an image is loaded.
+          void resize_rgba(const std::vector<unsigned char>& src, int sw, int sh, std::vector<unsigned char>& dst, int dw, int dh) {
+          	dst.assign(size_t(dw) * dh * 4, 0);
+          	std::vector<int> x0(dw), x1(dw);
+          	std::vector<float> wx(dw);
+          	for (int x = 0; x < dw; x++) {
+          		float fx = (x + 0.5f) * float(sw) / float(dw) - 0.5f;
+          		int ix = int(std::floor(fx));
+          		wx[x] = fx - float(ix);
+          		x0[x] = std::min(std::max(ix, 0), sw - 1);
+          		x1[x] = std::min(std::max(ix + 1, 0), sw - 1);
+          	}
+          	for (int y = 0; y < dh; y++) {
+          		float fy = (y + 0.5f) * float(sh) / float(dh) - 0.5f;
+          		int iy = int(std::floor(fy));
+          		float wy = fy - float(iy);
+          		const unsigned char* r0 = &src[size_t(std::min(std::max(iy, 0), sh - 1)) * sw * 4];
+          		const unsigned char* r1 = &src[size_t(std::min(std::max(iy + 1, 0), sh - 1)) * sw * 4];
+          		unsigned char* o = &dst[size_t(y) * dw * 4];
+          		for (int x = 0; x < dw; x++, o += 4) {
+          			const unsigned char *a = r0 + x0[x] * 4, *b = r0 + x1[x] * 4, *c = r1 + x0[x] * 4, *d = r1 + x1[x] * 4;
+          			const float fx = wx[x];
+          			for (int k = 0; k < 4; k++) {
+          				float top = a[k] + (b[k] - a[k]) * fx;
+          				float bot = c[k] + (d[k] - c[k]) * fx;
+          				o[k] = (unsigned char)(top + (bot - top) * wy + 0.5f);
+          			}
+          		}
+          	}
+          }
+
+          bool ends_with(const std::string& s, const char* suffix) {
+          	size_t n = strlen(suffix);
+          	return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+          }
+
+          inline bool rect_eq(const SDL_Rect& a, const SDL_Rect& b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
+
+          }  // namespace
+
+          Rml::CompiledGeometryHandle RenderSDL::CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
+                                                                 Rml::Span<const int> indices) {
+          	auto* g = new Geometry;
+          	static uint64_t next_geometry_id = 1;
+          	g->id = next_geometry_id++;
+          	g->vertices.resize(vertices.size());
+          	for (size_t i = 0; i < vertices.size(); i++) {
+          		const Rml::Vertex& v = vertices[i];
+          		SDL_Vertex& o = g->vertices[i];
+          		o.position = {v.position.x, v.position.y};
+          		o.color = unpremultiply(v.colour);
+          		o.tex_coord = {v.tex_coord.x, v.tex_coord.y};
+          		if (i == 0) {
+          			g->minx = g->maxx = v.position.x;
+          			g->miny = g->maxy = v.position.y;
+          		} else {
+          			g->minx = std::min(g->minx, v.position.x), g->maxx = std::max(g->maxx, v.position.x);
+          			g->miny = std::min(g->miny, v.position.y), g->maxy = std::max(g->maxy, v.position.y);
+          		}
+          	}
+          	g->indices.assign(indices.begin(), indices.end());
+          	return reinterpret_cast<Rml::CompiledGeometryHandle>(g);
+          }
+
+          static bool same_color(const SDL_Color& a, const SDL_Color& b) {
+          	return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+          }
+
+          // Two triangles (6 indices) covering an axis-aligned rectangle with one
+          // colour: boxes, images and glyphs. Drawn as a rect fill or a texture copy.
+          // (dx, dy): the translation RmlUi asked for, added to the rectangle.
+          bool RenderSDL::draw_rect(const SDL_Vertex* verts, const int* idx, SDL_Texture* tex, float dx, float dy) {
+          	int corner[4], n = 0;
+          	for (int i = 0; i < 6; i++) {
+          		bool seen = false;
+          		for (int j = 0; j < n; j++) seen |= corner[j] == idx[i];
+          		if (seen) continue;
+          		if (n == 4) return false;
+          		corner[n++] = idx[i];
+          	}
+          	if (n != 4) return false;
+          	float x0 = verts[corner[0]].position.x, x1 = x0, y0 = verts[corner[0]].position.y, y1 = y0;
+          	for (int i = 1; i < 4; i++) {
+          		const SDL_FPoint& p = verts[corner[i]].position;
+          		x0 = std::min(x0, p.x), x1 = std::max(x1, p.x);
+          		y0 = std::min(y0, p.y), y1 = std::max(y1, p.y);
+          	}
+          	if (!(x1 > x0 && y1 > y0)) return false;
+          	// Each vertex on a different corner, all one colour.
+          	const SDL_Vertex* at[4] = {nullptr, nullptr, nullptr, nullptr};  // TL, TR, BL, BR
+          	for (int i = 0; i < 4; i++) {
+          		const SDL_Vertex& v = verts[corner[i]];
+          		bool l = v.position.x == x0, r = v.position.x == x1, t = v.position.y == y0, b = v.position.y == y1;
+          		if (!(l || r) || !(t || b)) return false;
+          		int k = (r ? 1 : 0) + (b ? 2 : 0);
+          		if (at[k]) return false;
+          		at[k] = &v;
+          		if (!same_color(v.color, verts[corner[0]].color)) return false;
+          	}
+          	// The shared edge must be a diagonal, or the triangles overlap.
+          	int shared = 0;
+          	for (int i = 0; i < 3; i++)
+          		for (int j = 3; j < 6; j++)
+          			if (idx[i] == idx[j]) shared++;
+          	if (shared != 2) return false;
+          	for (int i = 0; i < 3; i++)
+          		for (int j = i + 1; j < 3; j++) {
+          			const SDL_FPoint &a = verts[idx[i]].position, &b = verts[idx[j]].position;
+          			bool in_second = false, in_second2 = false;
+          			for (int k = 3; k < 6; k++) in_second |= idx[k] == idx[i], in_second2 |= idx[k] == idx[j];
+          			if (in_second && in_second2 && (a.x == b.x || a.y == b.y)) return false;
+          		}
+
+          	const SDL_Color c = at[0]->color;
+          	SDL_FRect dst = {x0 + dx, y0 + dy, x1 - x0, y1 - y0};
+          	if (!tex) {
+          		SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+          		SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
+          		SDL_RenderFillRectF(renderer_, &dst);
+          		return true;
+          	}
+          	const SDL_FPoint &tl = at[0]->tex_coord, &br = at[3]->tex_coord;
+          	if (at[1]->tex_coord.x != br.x || at[1]->tex_coord.y != tl.y || at[2]->tex_coord.x != tl.x ||
+          	    at[2]->tex_coord.y != br.y || !(br.x > tl.x) || !(br.y > tl.y))
+          		return false;
+          	int tw = 0, th = 0;
+          	SDL_QueryTexture(tex, nullptr, nullptr, &tw, &th);
+          	SDL_Rect src;
+          	src.x = int(std::lround(tl.x * tw));
+          	src.y = int(std::lround(tl.y * th));
+          	src.w = int(std::lround(br.x * tw)) - src.x;
+          	src.h = int(std::lround(br.y * th)) - src.y;
+          	if (src.w <= 0 || src.h <= 0) return false;
+          	// An image with no transparent pixel, drawn at full opacity: a plain copy.
+          	if (g_opaque.count(tex)) SDL_SetTextureBlendMode(tex, c.a == 255 ? SDL_BLENDMODE_NONE : SDL_BLENDMODE_BLEND);
+          	SDL_SetTextureColorMod(tex, c.r, c.g, c.b);
+          	SDL_SetTextureAlphaMod(tex, c.a);
+          	SDL_RenderCopyF(renderer_, tex, &src, &dst);
+          	// Triangles drawn with this texture take their colour from the vertices.
+          	SDL_SetTextureColorMod(tex, 255, 255, 255);
+          	SDL_SetTextureAlphaMod(tex, 255);
+          	return true;
+          }
+
+          void RenderSDL::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::Vector2f translation, Rml::TextureHandle texture) {
+          	auto* g = reinterpret_cast<Geometry*>(handle);
+          	if (!g || g->indices.empty()) return;
+          	Cmd c;
+          	c.id = g->id;
+          	c.g = handle;
+          	c.t = translation;
+          	c.tex = texture;
+          	if (!record_) {  // immediate drawing
+          		c.sc_on = scissor_enabled_;
+          		c.sc = scissor_;
+          		draw_geometry(c);
+          		return;
+          	}
+          	c.sc_on = rec_sc_on_;
+          	c.sc = rec_sc_;
+          	SDL_Rect b;
+          	b.x = int(std::floor(g->minx + translation.x)) - 2;
+          	b.y = int(std::floor(g->miny + translation.y)) - 2;
+          	b.w = int(std::ceil(g->maxx + translation.x)) + 2 - b.x;
+          	b.h = int(std::ceil(g->maxy + translation.y)) + 2 - b.y;
+          	if (rec_sc_on_) {
+          		SDL_Rect o;
+          		if (SDL_IntersectRect(&b, &rec_sc_, &o)) b = o;
+          		else b = {0, 0, 0, 0};
+          	}
+          	c.bbox = b;
+          	cmds_.push_back(c);
+          }
+
+          void RenderSDL::draw_geometry(const Cmd& c) {
+          	auto* g = reinterpret_cast<Geometry*>(c.g);
+          	if (!g || g->indices.empty()) return;
+          	const SDL_Vertex* verts = g->vertices.data();
+          	// SDL's software renderer merges neighbouring triangles into rectangles
+          	// even when they aren't (RmlUi's rounded boxes are triangle fans), which
+          	// draws parts of translucent boxes twice. So rectangles are drawn here and
+          	// any other triangle goes to SDL on its own, where nothing gets merged.
+          	// The translation is applied per rectangle / per triangle: no copy of the
+          	// whole vertex array on every call.
+          	auto* tex = reinterpret_cast<SDL_Texture*>(c.tex);
+          	const int* idx = g->indices.data();
+          	const size_t count = g->indices.size();
+          	static const int kTri[3] = {0, 1, 2};
+          	for (size_t i = 0; i + 3 <= count;) {
+          		if (i + 6 <= count && draw_rect(verts, idx + i, tex, c.t.x, c.t.y)) {
+          			i += 6;
+          			continue;
+          		}
+          		SDL_Vertex tri[3];
+          		for (int k = 0; k < 3; k++) {
+          			tri[k] = verts[idx[i + k]];
+          			tri[k].position.x += c.t.x;
+          			tri[k].position.y += c.t.y;
+          		}
+          		if (tex && g_opaque.count(tex)) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+          		SDL_RenderGeometry(renderer_, tex, tri, 3, kTri, 3);
+          		i += 3;
+          	}
+          }
+
+          void RenderSDL::ReleaseGeometry(Rml::CompiledGeometryHandle handle) { delete reinterpret_cast<Geometry*>(handle); }
+
+          Rml::TextureHandle RenderSDL::LoadTexture(Rml::Vector2i& dimensions, const Rml::String& source) {
+          	std::vector<unsigned char> px;
+          	int w = 0, h = 0;
+          	if (!load_image_rgba(source, px, w, h)) {
+          		dlog("texture: can't load %s", source.c_str());
+          		return 0;
+          	}
+          	// The texture is made at the size it is drawn at (on the output, which is
+          	// out_scale_ times the 1920x1080 layout), so SDL copies it 1:1 instead of
+          	// stretching it with a filter on every frame. The big gradient images are
+          	// tiny files that the layout stretches over the screen: expanded here, once.
+          	int tw = w, th = h;
+          	struct Fixed {
+          		const char* name;
+          		int w, h;
+          	};
+          	static const Fixed kFixed[] = {{"shade_top.png", 1920, 200}, {"shade_v.png", 1920, 440}, {"shade_detail.png", 1920, 1080}};
+          	bool fixed = false;
+          	for (const Fixed& f : kFixed)
+          		if (ends_with(source, f.name)) {
+          			tw = std::max(1, int(std::lround(f.w * out_scale_)));
+          			th = std::max(1, int(std::lround(f.h * out_scale_)));
+          			fixed = true;
+          		}
+          	if (!fixed && out_scale_ < 0.999) {
+          		tw = std::max(1, int(std::lround(w * out_scale_)));
+          		th = std::max(1, int(std::lround(h * out_scale_)));
+          	}
+          	if (tw != w || th != h) {
+          		std::vector<unsigned char> resized;
+          		resize_rgba(px, w, h, resized, tw, th);
+          		px.swap(resized);
+          	}
+          	SDL_Texture* t = make_texture(renderer_, px.data(), tw, th);
+          	if (!t) return 0;
+          	tex_created_ = true;
+          	dimensions = {w, h};  // the layout sees the image's own size
+          	return reinterpret_cast<Rml::TextureHandle>(t);
+          }
+
+          Rml::TextureHandle RenderSDL::GenerateTexture(Rml::Span<const Rml::byte> source, Rml::Vector2i dimensions) {
+          	// Font glyphs and similar, premultiplied: convert to straight alpha.
+          	std::vector<unsigned char> px(source.begin(), source.end());
+          	for (size_t i = 0; i + 3 < px.size(); i += 4) {
+          		unsigned a = px[i + 3];
+          		if (a == 0 || a == 255) continue;
+          		px[i + 0] = (unsigned char)std::min(255u, px[i + 0] * 255u / a);
+          		px[i + 1] = (unsigned char)std::min(255u, px[i + 1] * 255u / a);
+          		px[i + 2] = (unsigned char)std::min(255u, px[i + 2] * 255u / a);
+          	}
+          	SDL_Texture* t = make_texture(renderer_, px.data(), dimensions.x, dimensions.y);
+          	if (t) tex_created_ = true;
+          	return reinterpret_cast<Rml::TextureHandle>(t);
+          }
+
+          void RenderSDL::ReleaseTexture(Rml::TextureHandle texture) {
+          	if (!texture) return;
+          	auto* t = reinterpret_cast<SDL_Texture*>(texture);
+          	g_opaque.erase(t);
+          	tex_released_ = true;
+          	SDL_DestroyTexture(t);
+          }
+
+          // The clip is the scissor region RmlUi asked for, cut to the area being redrawn.
+          void RenderSDL::apply_clip() {
+          	clip_empty_ = false;
+          	SDL_Rect r{0, 0, 0, 0};
+          	bool use = false;
+          	if (scissor_enabled_) r = scissor_, use = true;
+          	if (have_dirty_) {
+          		if (use) {
+          			SDL_Rect o;
+          			if (!SDL_IntersectRect(&r, &dirty_, &o)) {
+          				clip_empty_ = true;
+          				return;
+          			}
+          			r = o;
+          		} else {
+          			r = dirty_;
+          		}
+          		use = true;
+          	}
+          	set_clip(use ? &r : nullptr);
+          }
+
+          // SDL converts a logical clip rectangle with float multiplications and floors,
+          // which at 720p (scale 2/3) can lose a pixel row or column at its edge. When
+          // the output is smaller than the layout the clip is set in output pixels, with
+          // the rounding done here.
+          SDL_Rect RenderSDL::to_output(const SDL_Rect& r) const {
+          	SDL_Rect p;
+          	p.x = int(std::lround(r.x * out_scale_));
+          	p.y = int(std::lround(r.y * out_scale_));
+          	p.w = int(std::lround((r.x + r.w) * out_scale_)) - p.x;
+          	p.h = int(std::lround((r.y + r.h) * out_scale_)) - p.y;
+          	return p;
+          }
+
+          void RenderSDL::set_clip(const SDL_Rect* r) {
+          	if (!r || out_scale_ >= 0.999) {
+          		SDL_RenderSetClipRect(renderer_, r);
+          		return;
+          	}
+          	float sx = 1, sy = 1;
+          	SDL_RenderGetScale(renderer_, &sx, &sy);
+          	SDL_Rect p = to_output(*r);
+          	SDL_RenderSetScale(renderer_, 1.0f, 1.0f);
+          	SDL_RenderSetClipRect(renderer_, &p);
+          	SDL_RenderSetScale(renderer_, sx, sy);
+          }
+
+          void RenderSDL::EnableScissorRegion(bool enable) {
+          	if (record_) {
+          		rec_sc_on_ = enable;
+          		return;
+          	}
+          	scissor_enabled_ = enable;
+          	apply_clip();
+          }
+
+          void RenderSDL::SetScissorRegion(Rml::Rectanglei region) {
+          	SDL_Rect r = {region.Left(), region.Top(), region.Width(), region.Height()};
+          	if (record_) {
+          		rec_sc_ = r;
+          		return;
+          	}
+          	scissor_ = r;
+          	if (scissor_enabled_) apply_clip();
+          }
+
+          // ---------------------------------------------------------------------------
+          // Recording, comparing and replaying a frame's draw calls.
+
+          bool RenderSDL::same(const Cmd& a, const Cmd& b) {
+          	return a.id == b.id && a.t.x == b.t.x && a.t.y == b.t.y && a.tex == b.tex && a.sc_on == b.sc_on &&
+          	       (!a.sc_on || rect_eq(a.sc, b.sc));
+          }
+
+          void RenderSDL::BeginRecord() {
+          	prev_.swap(cmds_);  // the last picture; its handles are only compared, never used
+          	cmds_.clear();
+          	record_ = true;
+          	rec_sc_on_ = false;
+          	rec_sc_ = {0, 0, 0, 0};
+          }
+
+          bool RenderSDL::EndRecord(int screen_w, int screen_h, bool* full, SDL_Rect* dirty) {
+          	record_ = false;
+          	const SDL_Rect screen = {0, 0, screen_w, screen_h};
+          	*dirty = screen;
+          	*full = true;
+          	// A texture freed and another made in the same interval can sit at the same
+          	// address: then the draw calls can't tell what changed.
+          	const bool hazard = tex_created_ && tex_released_;
+          	tex_created_ = tex_released_ = false;
+          	const bool force = force_full_ || hazard || !damage_tracking_;
+          	force_full_ = false;
+
+          	const size_t n = prev_.size(), m = cmds_.size();
+          	size_t p = 0;
+          	while (p < n && p < m && same(prev_[p], cmds_[p])) p++;
+          	if (!force && p == n && p == m) return false;  // the same picture
+          	if (force) return true;
+
+          	size_t s = 0;
+          	while (s < n - p && s < m - p && same(prev_[n - 1 - s], cmds_[m - 1 - s])) s++;
+          	SDL_Rect u = {0, 0, 0, 0};
+          	bool any = false;
+          	auto add = [&](const SDL_Rect& r) {
+          		if (SDL_RectEmpty(&r)) return;
+          		if (!any) {
+          			u = r;
+          			any = true;
+          		} else {
+          			SDL_Rect o;
+          			SDL_UnionRect(&u, &r, &o);
+          			u = o;
+          		}
+          	};
+          	for (size_t i = p; i < n - s; i++) add(prev_[i].bbox);
+          	for (size_t i = p; i < m - s; i++) add(cmds_[i].bbox);
+          	if (!any) return false;  // changed calls that draw nothing
+          	SDL_Rect c;
+          	if (!SDL_IntersectRect(&u, &screen, &c)) return false;
+          	// SDL's software renderer recomputes the source rectangle of a stretched
+          	// image when the clip cuts it, so such an image would come out slightly
+          	// different at the edge of the redrawn area. Images are therefore redrawn
+          	// whole: grow the area until it contains every image it touches.
+          	// The area also snaps to a 6x6 logical-pixel grid, so its edges fall on
+          	// whole pixels at 1080p and 720p (a clip and a fill round differently).
+          	auto snap = [&](SDL_Rect& r) {
+          		int x0 = r.x / 6 * 6, y0 = r.y / 6 * 6;
+          		int x1 = std::min(screen_w, (r.x + r.w + 5) / 6 * 6), y1 = std::min(screen_h, (r.y + r.h + 5) / 6 * 6);
+          		r = {x0, y0, x1 - x0, y1 - y0};
+          	};
+          	for (int round = 0;; round++) {
+          		snap(c);
+          		bool grew = false;
+          		for (const Cmd& k : cmds_) {
+          			if (!k.tex || SDL_RectEmpty(&k.bbox) || !SDL_HasIntersection(&k.bbox, &c)) continue;
+          			SDL_Rect un;
+          			SDL_UnionRect(&c, &k.bbox, &un);
+          			if (!rect_eq(un, c)) {
+          				SDL_IntersectRect(&un, &screen, &c);
+          				snap(c);
+          				grew = true;
+          			}
+          		}
+          		if (!grew) break;
+          		if (round >= 6) return true;  // keeps growing: draw it all
+          	}
+          	if (int64_t(c.w) * c.h * 100 > int64_t(screen_w) * screen_h * 55) return true;  // most of it: all of it
+          	*full = false;
+          	*dirty = c;
+          	return true;
+          }
+
+          void RenderSDL::BeginDraw(const SDL_Rect* dirty) {
+          	have_dirty_ = dirty != nullptr;
+          	if (dirty) dirty_ = *dirty;
+          	scissor_enabled_ = false;
+          	apply_clip();
+          	SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_NONE);
+          	SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+          	if (dirty && out_scale_ >= 0.999) {
+          		SDL_RenderFillRect(renderer_, dirty);
+          	} else if (dirty) {
+          		float sx = 1, sy = 1;
+          		SDL_RenderGetScale(renderer_, &sx, &sy);
+          		SDL_Rect p = to_output(*dirty);
+          		SDL_RenderSetScale(renderer_, 1.0f, 1.0f);
+          		SDL_RenderFillRect(renderer_, &p);
+          		SDL_RenderSetScale(renderer_, sx, sy);
+          	} else {
+          		SDL_RenderClear(renderer_);
+          	}
+          	SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+          }
+
+          void RenderSDL::Replay() {
+          	record_ = false;
+          	for (const Cmd& c : cmds_) {
+          		if (SDL_RectEmpty(&c.bbox)) continue;
+          		if (have_dirty_ && !SDL_HasIntersection(&c.bbox, &dirty_)) continue;
+          		if (c.sc_on != scissor_enabled_ || (c.sc_on && !rect_eq(c.sc, scissor_))) {
+          			scissor_enabled_ = c.sc_on;
+          			if (c.sc_on) scissor_ = c.sc;
+          			apply_clip();
+          		}
+          		if (clip_empty_) continue;
+          		draw_geometry(c);
+          	}
+          	scissor_enabled_ = false;
+          	have_dirty_ = false;
+          	apply_clip();
+          }
+
+          // ---------------------------------------------------------------------------
+
+          void perf_bench(SDL_Renderer* r, SDL_Window* win) {
+          	const double freq = double(SDL_GetPerformanceFrequency());
+          	auto ms = [&]() { return double(SDL_GetPerformanceCounter()) * 1000.0 / freq; };
+          	const int W = 1920, H = 1080;
+          	std::vector<unsigned char> big(size_t(W) * H * 4), half(size_t(W / 2) * (H / 2) * 4), small(60 * 60 * 4, 200);
+          	for (size_t i = 0; i < big.size(); i += 4)
+          		big[i] = (unsigned char)(40 + ((i >> 12) % 100)), big[i + 1] = 60, big[i + 2] = 90, big[i + 3] = 255;
+          	for (size_t i = 0; i < half.size(); i += 4)
+          		half[i] = (unsigned char)(40 + ((i >> 11) % 100)), half[i + 1] = 60, half[i + 2] = 90, half[i + 3] = 255;
+          	SDL_Texture* tb = SDL_CreateTexture(r, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, W, H);
+          	SDL_Texture* th = SDL_CreateTexture(r, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, W / 2, H / 2);
+          	SDL_Texture* ts = SDL_CreateTexture(r, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, 60, 60);
+          	if (!tb || !th || !ts) {
+          		dlog("bench: can't create textures: %s", SDL_GetError());
+          	} else {
+          		SDL_UpdateTexture(tb, nullptr, big.data(), W * 4);
+          		SDL_UpdateTexture(th, nullptr, half.data(), W / 2 * 4);
+          		SDL_UpdateTexture(ts, nullptr, small.data(), 60 * 4);
+          		auto run = [&](int n, const std::function<void()>& fn) {
+          			fn();
+          			SDL_RenderFlush(r);
+          			double t0 = ms();
+          			for (int i = 0; i < n; i++) fn();
+          			SDL_RenderFlush(r);
+          			return (ms() - t0) / n;
+          		};
+          		SDL_RenderSetClipRect(r, nullptr);
+          		SDL_SetRenderDrawColor(r, 20, 20, 20, 255);
+          		double clear = run(5, [&] { SDL_RenderClear(r); });
+          		SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+          		SDL_SetRenderDrawColor(r, 20, 20, 20, 128);
+          		double fill_blend = run(3, [&] { SDL_RenderFillRect(r, nullptr); });
+          		SDL_SetTextureBlendMode(tb, SDL_BLENDMODE_BLEND);
+          		double blit_blend = run(3, [&] { SDL_RenderCopy(r, tb, nullptr, nullptr); });
+          		SDL_SetTextureBlendMode(tb, SDL_BLENDMODE_NONE);
+          		double blit_copy = run(3, [&] { SDL_RenderCopy(r, tb, nullptr, nullptr); });
+          		SDL_SetTextureBlendMode(th, SDL_BLENDMODE_BLEND);
+          		SDL_SetTextureScaleMode(th, SDL_ScaleModeLinear);
+          		double stretch_lin = run(2, [&] { SDL_RenderCopy(r, th, nullptr, nullptr); });
+          		SDL_SetTextureScaleMode(th, SDL_ScaleModeNearest);
+          		double stretch_near = run(2, [&] { SDL_RenderCopy(r, th, nullptr, nullptr); });
+          		SDL_SetRenderDrawColor(r, 200, 50, 50, 160);
+          		double fills = run(1, [&] {
+          			for (int i = 0; i < 2000; i++) {
+          				SDL_Rect q = {(i * 37) % 1900, (i * 53) % 1060, 10, 10};
+          				SDL_RenderFillRect(r, &q);
+          			}
+          		});
+          		SDL_SetTextureBlendMode(ts, SDL_BLENDMODE_BLEND);
+          		double blits = run(1, [&] {
+          			for (int i = 0; i < 300; i++) {
+          				SDL_Rect q = {(i * 61) % 1850, (i * 47) % 1010, 60, 60};
+          				SDL_RenderCopy(r, ts, nullptr, &q);
+          			}
+          		});
+          		double tris = run(1, [&] {
+          			for (int i = 0; i < 200; i++) {
+          				float x = float((i * 71) % 1800), y = float((i * 43) % 1000);
+          				SDL_Vertex v[3];
+          				SDL_Color col = {200, 60, 60, 160};
+          				v[0] = {{x, y}, col, {0, 0}};
+          				v[1] = {{x + 50, y}, col, {0, 0}};
+          				v[2] = {{x + 25, y + 50}, col, {0, 0}};
+          				SDL_RenderGeometry(r, nullptr, v, 3, nullptr, 0);
+          			}
+          		});
+          		double present_full = 0, present_1px = 0, present_small = 0;
+          		SDL_RenderClear(r);
+          		{
+          			double t0 = ms();
+          			for (int i = 0; i < 3; i++) SDL_RenderPresent(r);
+          			present_full = (ms() - t0) / 3;
+          		}
+          		if (win) {
+          			SDL_Rect one = {0, 0, 1, 1}, sm = {100, 100, 300, 200};
+          			double t0 = ms();
+          			for (int i = 0; i < 3; i++) SDL_UpdateWindowSurfaceRects(win, &one, 1);
+          			present_1px = (ms() - t0) / 3;
+          			t0 = ms();
+          			for (int i = 0; i < 3; i++) SDL_UpdateWindowSurfaceRects(win, &sm, 1);
+          			present_small = (ms() - t0) / 3;
+          		}
+          		dlog("bench (ms): clear 1080p %.1f | fill-blend 1080p %.1f | blit-blend 1080p %.1f | blit-copy 1080p %.1f | "
+          		     "stretch-linear 2x %.1f | stretch-nearest 2x %.1f",
+          		     clear, fill_blend, blit_blend, blit_copy, stretch_lin, stretch_near);
+          		dlog("bench (ms): 2000 small fills %.1f | 300 small blits %.1f | 200 triangles %.1f | present full %.1f | "
+          		     "present 1px %.1f | present 300x200 %.1f",
+          		     fills, blits, tris, present_full, present_1px, present_small);
+          	}
+          	if (tb) SDL_DestroyTexture(tb);
+          	if (th) SDL_DestroyTexture(th);
+          	if (ts) SDL_DestroyTexture(ts);
+          	SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+          	SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+          	SDL_RenderClear(r);
+          }
+
+          // ---------------------------------------------------------------------------
+
+          double SystemSDL::GetElapsedTime() {
+          	static const double start = now_seconds();
+          	return now_seconds() - start;
+          }
+
+          bool SystemSDL::LogMessage(Rml::Log::Type type, const Rml::String& message) {
+          	const char* kind = "info";
+          	switch (type) {
+          	case Rml::Log::LT_ERROR: kind = "error"; break;
+          	case Rml::Log::LT_ASSERT: kind = "assert"; break;
+          	case Rml::Log::LT_WARNING: kind = "warning"; break;
+          	case Rml::Log::LT_DEBUG: return true;
+          	default: break;
+          	}
+          	dlog("rmlui %s: %s", kind, message.c_str());
+          	return true;
+          }
+
+          void SystemSDL::JoinPath(Rml::String& translated_path, const Rml::String& document_path, const Rml::String& path) {
+          	if (!path.empty() && path[0] == '/') {
+          		translated_path = path;
+          		return;
+          	}
+          	Rml::SystemInterface::JoinPath(translated_path, document_path, path);
+          }
+          EOF_CPP
+          cat > native/perf_patch.py <<'EOF_PY'
           #!/usr/bin/env python3
-          """PS4 performance patch for the Stremio port (applied after apply_ps4_port.py).
+          """PS4 performance patch v2 for the Stremio port (applied after apply_ps4_port.py).
 
-          1. Idle-frame skipping: RmlUi's draw calls are recorded first; when they are
-             identical to the last frame drawn, the whole software render + 1080p
-             window upload is skipped (a keep-alive present is still done every 50 ms
-             so system overlays/dialogs keep working).
-          2. Cheaper geometry drawing: no per-call copy of the whole vertex array; a
-             rectangle is translated in place, other triangles are drawn from a
-             3-vertex local array.
-          3. Optional 720p output: create an empty file /data/stremio/720p on the PS4
-             and the window (and so the software render + upload) is 1280x720 while the
-             UI keeps its 1920x1080 layout (SDL scales it). Falls back to 1080p if the
-             window cannot be created.
-          4. Performance line in /data/stremio/log.txt every 5 seconds.
+           1. Unchanged pictures cost nothing (RmlUi's draw calls are compared with the
+              last picture drawn).
+           2. Damage tracking: only the screen area that changed is cleared, redrawn and
+              uploaded to the GPU (SDL_UpdateWindowSurfaceRects), when it is a small part.
+           3. Opaque images are copied instead of blended; the big gradient images are
+              made at the size they are drawn at; at 720p all images are made at 720p size.
+           4. Optional 720p output: empty file /data/stremio/720p.
+              /data/stremio/fullredraw turns damage tracking off, /data/stremio/nobench
+              skips the start-up benchmark.
+           5. Timings in /data/stremio/log.txt (start-up benchmark + a line every 5 s).
 
-          Usage: perf_patch.py SRC_DIR
+          Usage: perf_patch.py SRC_DIR   (render_sdl.h/.cpp are read from ./perf_files/)
           """
           from __future__ import annotations
 
+          import hashlib
           import sys
           from pathlib import Path
+
+          UPSTREAM_SHA = {
+              "src/render_sdl.h": "b25d2041ff636c626259ee19b0b74a7450ce09382b06c8397f2cd6d7e05131eb",
+              "src/render_sdl.cpp": "6acef9c6acebeb2b2e9bf0d8629d88800878ef54dc057228bfff17d9d3655b64",
+          }
 
 
           def die(msg: str) -> None:
@@ -85,259 +847,29 @@ jobs:
               print(f"~ {path.name}: {label}")
 
 
-          def rep_between(path: Path, start: str, end: str, new: str, label: str) -> None:
-              s = path.read_text(encoding="utf-8")
-              if s.count(start) != 1 or s.count(end) != 1:
-                  die(f"{label}: start/end markers not unique in {path}")
-              a = s.index(start)
-              b = s.index(end)
-              if b <= a:
-                  die(f"{label}: markers out of order in {path}")
-              path.write_text(s[:a] + new + s[b:], encoding="utf-8")
-              print(f"~ {path.name}: {label}")
-
-
-          def patch_header(src: Path) -> None:
-              h = src / "src" / "render_sdl.h"
-              if "PS4_PERF_PATCH" in h.read_text(encoding="utf-8"):
-                  die("render_sdl.h already patched")
-              rep(h, "#include <string>\n", "#include <cstdint>\n#include <string>\n#include <vector>\n", "includes")
-              rep(
-                  h,
-                  """	void BeginFrame();
-
-          private:
-          	bool draw_rect(const SDL_Vertex* verts, const int* idx, SDL_Texture* tex);
-
-          	SDL_Renderer* renderer_;
-          	bool scissor_enabled_ = false;
-          	SDL_Rect scissor_{0, 0, 0, 0};
-          };""",
-                  """	void BeginFrame();
-
-          	// PS4_PERF_PATCH: idle-frame skipping. Between BeginRecord() and
-          	// EndRecord(), RmlUi's draw calls are only recorded (and hashed). EndRecord()
-          	// returns true when they differ from the last frame it reported, or when a
-          	// texture/geometry was created or released. Replay() then draws them.
-          	void BeginRecord();
-          	bool EndRecord();
-          	void Replay();
-
-          private:
-          	struct Cmd {
-          		int op;  // 0 geometry, 1 enable scissor, 2 set scissor
-          		Rml::CompiledGeometryHandle g;
-          		Rml::Vector2f t;
-          		Rml::TextureHandle tex;
-          		Rml::Rectanglei region;
-          	};
-          	void draw_geometry(Rml::CompiledGeometryHandle handle, Rml::Vector2f translation, Rml::TextureHandle texture);
-          	bool draw_rect(const SDL_Vertex* verts, const int* idx, SDL_Texture* tex, float dx, float dy);
-          	void mix(uint64_t v) {
-          		hash_ ^= v;
-          		hash_ *= 1099511628211ull;
-          	}
-
-          	SDL_Renderer* renderer_;
-          	bool scissor_enabled_ = false;
-          	SDL_Rect scissor_{0, 0, 0, 0};
-          	std::vector<Cmd> cmds_;
-          	bool record_ = false;
-          	bool resource_dirty_ = true;
-          	uint64_t hash_ = 0, last_hash_ = 0;
-          };""",
-                  "header API",
-              )
-
-
-          NEW_RENDER_GEOMETRY = r'''void RenderSDL::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::Vector2f translation, Rml::TextureHandle texture) {
-          	if (record_) {
-          		auto* g = reinterpret_cast<Geometry*>(handle);
-          		if (!g || g->indices.empty()) return;
-          		cmds_.push_back({0, handle, translation, texture, Rml::Rectanglei()});
-          		uint32_t tx, ty;
-          		memcpy(&tx, &translation.x, 4);
-          		memcpy(&ty, &translation.y, 4);
-          		mix(0x100 + g->id);
-          		mix((uint64_t(tx) << 32) | ty);
-          		mix(uint64_t(texture));
-          		return;
-          	}
-          	draw_geometry(handle, translation, texture);
-          }
-
-          void RenderSDL::draw_geometry(Rml::CompiledGeometryHandle handle, Rml::Vector2f translation, Rml::TextureHandle texture) {
-          	auto* g = reinterpret_cast<Geometry*>(handle);
-          	if (!g || g->indices.empty()) return;
-          	const SDL_Vertex* verts = g->vertices.data();
-          	// SDL's software renderer merges neighbouring triangles into rectangles
-          	// even when they aren't (RmlUi's rounded boxes are triangle fans), which
-          	// draws parts of translucent boxes twice. So rectangles are drawn here and
-          	// any other triangle goes to SDL on its own, where nothing gets merged.
-          	// The translation is applied per rectangle / per triangle: no copy of the
-          	// whole vertex array on every call.
-          	auto* tex = reinterpret_cast<SDL_Texture*>(texture);
-          	const int* idx = g->indices.data();
-          	const size_t count = g->indices.size();
-          	static const int kTri[3] = {0, 1, 2};
-          	for (size_t i = 0; i + 3 <= count;) {
-          		if (i + 6 <= count && draw_rect(verts, idx + i, tex, translation.x, translation.y)) {
-          			i += 6;
-          			continue;
-          		}
-          		SDL_Vertex tri[3];
-          		for (int k = 0; k < 3; k++) {
-          			tri[k] = verts[idx[i + k]];
-          			tri[k].position.x += translation.x;
-          			tri[k].position.y += translation.y;
-          		}
-          		SDL_RenderGeometry(renderer_, tex, tri, 3, kTri, 3);
-          		i += 3;
-          	}
-          }
-
-          '''
-
-
-          def patch_render_cpp(src: Path) -> None:
-              c = src / "src" / "render_sdl.cpp"
-              if "PS4_PERF_PATCH" in c.read_text(encoding="utf-8"):
-                  die("render_sdl.cpp already patched")
-              rep(
-                  c,
-                  "struct Geometry {\n\tstd::vector<SDL_Vertex> vertices;\n\tstd::vector<int> indices;\n};",
-                  "struct Geometry {\n\tuint64_t id = 0;  // PS4_PERF_PATCH: unique, for frame hashing\n\tstd::vector<SDL_Vertex> vertices;\n\tstd::vector<int> indices;\n};",
-                  "Geometry id",
-              )
-              rep(
-                  c,
-                  "\tauto* g = new Geometry;\n\tg->vertices.resize(vertices.size());",
-                  "\tauto* g = new Geometry;\n\tstatic uint64_t next_geometry_id = 1;\n\tg->id = next_geometry_id++;\n\tresource_dirty_ = true;\n\tg->vertices.resize(vertices.size());",
-                  "CompileGeometry id",
-              )
-              rep(
-                  c,
-                  "bool RenderSDL::draw_rect(const SDL_Vertex* verts, const int* idx, SDL_Texture* tex) {",
-                  "bool RenderSDL::draw_rect(const SDL_Vertex* verts, const int* idx, SDL_Texture* tex, float dx, float dy) {",
-                  "draw_rect signature",
-              )
-              rep(
-                  c,
-                  "\tSDL_FRect dst = {x0, y0, x1 - x0, y1 - y0};",
-                  "\tSDL_FRect dst = {x0 + dx, y0 + dy, x1 - x0, y1 - y0};",
-                  "draw_rect translation",
-              )
-              rep_between(
-                  c,
-                  "void RenderSDL::RenderGeometry(",
-                  "void RenderSDL::ReleaseGeometry(",
-                  NEW_RENDER_GEOMETRY,
-                  "RenderGeometry fast path + recording",
-              )
-              rep(
-                  c,
-                  "void RenderSDL::ReleaseGeometry(Rml::CompiledGeometryHandle handle) { delete reinterpret_cast<Geometry*>(handle); }",
-                  "void RenderSDL::ReleaseGeometry(Rml::CompiledGeometryHandle handle) {\n\tresource_dirty_ = true;\n\tdelete reinterpret_cast<Geometry*>(handle);\n}",
-                  "ReleaseGeometry dirty",
-              )
-              rep(
-                  c,
-                  "Rml::TextureHandle RenderSDL::LoadTexture(Rml::Vector2i& dimensions, const Rml::String& source) {\n",
-                  "Rml::TextureHandle RenderSDL::LoadTexture(Rml::Vector2i& dimensions, const Rml::String& source) {\n\tresource_dirty_ = true;\n",
-                  "LoadTexture dirty",
-              )
-              rep(
-                  c,
-                  "Rml::TextureHandle RenderSDL::GenerateTexture(Rml::Span<const Rml::byte> source, Rml::Vector2i dimensions) {\n",
-                  "Rml::TextureHandle RenderSDL::GenerateTexture(Rml::Span<const Rml::byte> source, Rml::Vector2i dimensions) {\n\tresource_dirty_ = true;\n",
-                  "GenerateTexture dirty",
-              )
-              rep(
-                  c,
-                  "void RenderSDL::ReleaseTexture(Rml::TextureHandle texture) {\n",
-                  "void RenderSDL::ReleaseTexture(Rml::TextureHandle texture) {\n\tresource_dirty_ = true;\n",
-                  "ReleaseTexture dirty",
-              )
-              rep(
-                  c,
-                  "void RenderSDL::EnableScissorRegion(bool enable) {\n",
-                  "void RenderSDL::EnableScissorRegion(bool enable) {\n\tif (record_) {\n\t\tcmds_.push_back({1, enable ? 1u : 0u, Rml::Vector2f(), 0, Rml::Rectanglei()});\n\t\tmix(enable ? 0x201 : 0x200);\n\t\treturn;\n\t}\n",
-                  "EnableScissorRegion record",
-              )
-              rep(
-                  c,
-                  "void RenderSDL::SetScissorRegion(Rml::Rectanglei region) {\n",
-                  "void RenderSDL::SetScissorRegion(Rml::Rectanglei region) {\n\tif (record_) {\n\t\tcmds_.push_back({2, 0, Rml::Vector2f(), 0, region});\n\t\tmix(0x300 + uint64_t(uint32_t(region.Left())));\n\t\tmix(uint64_t(uint32_t(region.Top())) << 32 | uint32_t(region.Width()));\n\t\tmix(uint64_t(uint32_t(region.Height())));\n\t\treturn;\n\t}\n",
-                  "SetScissorRegion record",
-              )
-              rep(
-                  c,
-                  "void RenderSDL::BeginFrame() {\n\tscissor_enabled_ = false;\n\tSDL_RenderSetClipRect(renderer_, nullptr);\n}\n",
-                  """void RenderSDL::BeginFrame() {
-          	scissor_enabled_ = false;
-          	SDL_RenderSetClipRect(renderer_, nullptr);
-          }
-
-          // PS4_PERF_PATCH: idle-frame skipping (see render_sdl.h).
-          void RenderSDL::BeginRecord() {
-          	cmds_.clear();
-          	record_ = true;
-          	hash_ = 1469598103934665603ull;
-          }
-
-          bool RenderSDL::EndRecord() {
-          	record_ = false;
-          	bool changed = resource_dirty_ || hash_ != last_hash_;
-          	resource_dirty_ = false;
-          	last_hash_ = hash_;
-          	return changed;
-          }
-
-          void RenderSDL::Replay() {
-          	record_ = false;
-          	for (const Cmd& c : cmds_) {
-          		switch (c.op) {
-          		case 0: draw_geometry(c.g, c.t, c.tex); break;
-          		case 1: EnableScissorRegion(c.g != 0); break;
-          		case 2: SetScissorRegion(c.region); break;
-          		default: break;
-          		}
-          	}
-          }
-          """,
-                  "BeginRecord/EndRecord/Replay",
-              )
-              # <cstring> for memcpy
-              rep(c, "#include <algorithm>\n#include <cmath>\n", "#include <algorithm>\n#include <cmath>\n#include <cstring>\n", "cstring include")
+          def replace_renderer(src: Path) -> None:
+              here = Path(__file__).resolve().parent / "perf_files"
+              for rel, sha in UPSTREAM_SHA.items():
+                  p = src / rel
+                  got = hashlib.sha256(p.read_bytes()).hexdigest()
+                  if got != sha:
+                      die(f"{rel} is not the expected version (sha256 {got}); refusing to overwrite")
+                  new = (here / Path(rel).name).read_bytes()
+                  p.write_bytes(new)
+                  print(f"~ {rel}: replaced")
 
 
           def patch_main(src: Path) -> None:
               m = src / "src" / "main.cpp"
               if "PS4_PERF_PATCH" in m.read_text(encoding="utf-8"):
                   die("main.cpp already patched")
-              # force-redraw counter, set on any input
-              rep(
-                  m,
-                  "struct Repeat {",
-                  "static int g_force_draw = 3;  // PS4_PERF_PATCH: frames to draw regardless of the idle check\n\nstruct Repeat {",
-                  "g_force_draw",
-              )
-              rep(
-                  m,
-                  "static void press(App& app, Repeat& rep, Btn b) {\n",
-                  "static void press(App& app, Repeat& rep, Btn b) {\n\tg_force_draw = 3;\n",
-                  "press forces redraw",
-              )
-              rep(
-                  m,
-                  "\t\tSDL_Event ev;\n\t\twhile (SDL_PollEvent(&ev)) {\n\t\t\tBtn b;",
-                  "\t\tSDL_Event ev;\n\t\twhile (SDL_PollEvent(&ev)) {\n\t\t\tg_force_draw = 3;\n\t\t\tBtn b;",
-                  "events force redraw",
-              )
-              # 720p opt-in output
-              rep(
-                  m,
-                  "\tint ww = kWidth, wh = kHeight;\n",
+              rep(m, "struct Repeat {",
+                  "static int g_force_draw = 3;  // PS4_PERF_PATCH: >0: next pictures are drawn whole\n\nstruct Repeat {",
+                  "g_force_draw")
+              rep(m, "\t\tSDL_Event ev;\n\t\twhile (SDL_PollEvent(&ev)) {\n\t\t\tBtn b;",
+                  "\t\tSDL_Event ev;\n\t\twhile (SDL_PollEvent(&ev)) {\n\t\t\tif (ev.type == SDL_WINDOWEVENT) g_force_draw = 3;\n\t\t\tBtn b;",
+                  "window events force a whole redraw")
+              rep(m, "\tint ww = kWidth, wh = kHeight;\n",
                   """\tint ww = kWidth, wh = kHeight;
           #ifdef PLATFORM_PS4
           	// PS4_PERF_PATCH: an empty file /data/stremio/720p makes the window (so the
@@ -346,77 +878,106 @@ jobs:
           	if (file_exists(data + "/720p")) ww = 1280, wh = 720;
           	dlog("perf: window %dx%d (%s)", ww, wh, ww == kWidth ? "1080p; create /data/stremio/720p for 720p" : "720p marker found");
           #endif
-          """,
-                  "720p marker",
-              )
-              rep(
-                  m,
-                  "\tSDL_Window* window = SDL_CreateWindow(\"Stremio\", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh, wflags);\n\tif (!window) {",
+          """, "720p marker")
+              rep(m, "\tSDL_Window* window = SDL_CreateWindow(\"Stremio\", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh, wflags);\n\tif (!window) {",
                   """\tSDL_Window* window = SDL_CreateWindow("Stremio", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh, wflags);
           	if (!window && (ww != kWidth || wh != kHeight)) {
           		dlog("perf: window %dx%d failed (%s); retrying at 1080p", ww, wh, SDL_GetError());
           		ww = kWidth, wh = kHeight;
           		window = SDL_CreateWindow("Stremio", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh, wflags);
           	}
-          	if (!window) {""",
-                  "720p window fallback",
-              )
-              # perf counters before the loop
-              rep(
-                  m,
-                  "\tdouble last_frame = now_seconds();\n",
-                  "\tdouble last_frame = now_seconds();\n\tdouble last_present = 0, perf_t0 = now_seconds(), perf_render_ms = 0;\n\tint perf_drawn = 0, perf_skipped = 0;\n",
-                  "perf counters",
-              )
-              rep(
-                  m,
-                  """		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+          	if (!window) {""", "720p window fallback")
+              rep(m, "\tRenderSDL render(renderer);\n",
+                  """\tRenderSDL render(renderer);
+          	// PS4_PERF_PATCH
+          	int out_w = kWidth, out_h = kHeight;
+          	SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
+          	const double out_scale = out_w > 0 && out_w < kWidth ? double(out_w) / kWidth : 1.0;
+          	render.SetOutputScale(out_scale);
+          	render.SetDamageTracking(!file_exists(data + "/fullredraw"));
+          	// Partial uploads only work when SDL draws straight into the window surface.
+          	const bool soft_present = surface_renderer || (info.flags & SDL_RENDERER_SOFTWARE) != 0;
+          	dlog("perf: output %dx%d (scale %.3f), %s, damage tracking %s", out_w, out_h, out_scale,
+          	     soft_present ? "software present" : "full present", file_exists(data + "/fullredraw") ? "off" : "on");
+          #ifdef PLATFORM_PS4
+          	if (!file_exists(data + "/nobench")) perf_bench(renderer, window);
+          #endif
+          """, "renderer setup")
+              rep(m, "\tdouble last_frame = now_seconds();\n",
+                  "\tdouble last_frame = now_seconds();\n\tdouble last_present = 0, perf_t0 = now_seconds(), perf_rec_ms = 0, perf_draw_ms = 0, perf_up_ms = 0, perf_area = 0;\n\tint perf_drawn = 0, perf_skipped = 0, perf_partial = 0;\n\tbool was_video = false;\n",
+                  "perf counters")
+              rep(m, """		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
           		SDL_RenderClear(renderer);
           		app.render_video();
           		render.BeginFrame();
           		ctx->Render();
           		SDL_RenderPresent(renderer);
           		if (surface_renderer) SDL_UpdateWindowSurface(window);
-          """,
-                  """		// PS4_PERF_PATCH: record RmlUi's draw calls first; draw (and present a
-          		// whole new picture) only when they changed, a video is on screen or
-          		// there was input. Otherwise only keep flipping every 50 ms so system
-          		// overlays and dialogs keep working.
+          """, """		// PS4_PERF_PATCH: record RmlUi's draw calls, compare them with the last
+          		// picture, and draw + upload only what changed. With nothing changed
+          		// only a 1x1 upload every 50 ms keeps system overlays/dialogs working.
           		const bool video_on = app.watching();
+          		const double t0 = now_seconds();
+          		if (video_on || was_video || g_force_draw > 0 || !soft_present) render.Invalidate();
+          		was_video = video_on;
+          		if (g_force_draw > 0) g_force_draw--;
           		render.BeginRecord();
           		ctx->Render();
-          		const bool changed = render.EndRecord();
-          		const double t_draw = now_seconds();
-          		if (changed || video_on || g_force_draw > 0) {
-          			if (g_force_draw > 0) g_force_draw--;
-          			SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-          			SDL_RenderClear(renderer);
-          			app.render_video();
-          			render.BeginFrame();
+          		bool full = true;
+          		SDL_Rect dirty = {0, 0, kWidth, kHeight};
+          		const bool changed = render.EndRecord(kWidth, kHeight, &full, &dirty);
+          		const double t1 = now_seconds();
+          		if (changed) {
+          			render.BeginDraw(full ? nullptr : &dirty);
+          			if (video_on) app.render_video();
           			render.Replay();
-          			SDL_RenderPresent(renderer);
-          			if (surface_renderer) SDL_UpdateWindowSurface(window);
-          			last_present = now_seconds();
-          			perf_drawn++;
-          			perf_render_ms += (last_present - t_draw) * 1000.0;
-          		} else {
-          			perf_skipped++;
-          			if (t_draw - last_present > 0.05) {
+          			SDL_RenderFlush(renderer);  // SDL's queued software drawing runs now
+          			const double t2 = now_seconds();
+          			if (full || !soft_present) {
           				SDL_RenderPresent(renderer);
           				if (surface_renderer) SDL_UpdateWindowSurface(window);
+          			} else {
+          				// the dirty rectangle, in window pixels, with a margin
+          				SDL_Rect r;
+          				r.x = std::max(0, int(std::floor(dirty.x * out_scale)) - 2);
+          				r.y = std::max(0, int(std::floor(dirty.y * out_scale)) - 2);
+          				r.w = std::min(out_w, int(std::ceil((dirty.x + dirty.w) * out_scale)) + 2) - r.x;
+          				r.h = std::min(out_h, int(std::ceil((dirty.y + dirty.h) * out_scale)) + 2) - r.y;
+          				SDL_UpdateWindowSurfaceRects(window, &r, 1);
+          				perf_partial++;
+          			}
+          			last_present = now_seconds();
+          			perf_drawn++;
+          			perf_rec_ms += (t1 - t0) * 1000.0;
+          			perf_draw_ms += (t2 - t1) * 1000.0;
+          			perf_up_ms += (last_present - t2) * 1000.0;
+          			perf_area += full ? 100.0 : 100.0 * dirty.w * dirty.h / (double(kWidth) * kHeight);
+          		} else {
+          			perf_skipped++;
+          			if (t1 - last_present > 0.05) {
+          				if (soft_present) {
+          					SDL_Rect one = {0, 0, 1, 1};
+          					SDL_UpdateWindowSurfaceRects(window, &one, 1);
+          				} else {
+          					SDL_RenderPresent(renderer);
+          				}
           				last_present = now_seconds();
           			}
           		}
-          		if (t_draw - perf_t0 >= 5.0) {
-          			dlog("perf: %d frames drawn (avg %.1f ms to render+present), %d skipped as unchanged, in %.1f s", perf_drawn,
-          			     perf_drawn ? perf_render_ms / perf_drawn : 0.0, perf_skipped, t_draw - perf_t0);
-          			perf_t0 = t_draw;
-          			perf_drawn = perf_skipped = 0;
-          			perf_render_ms = 0;
+          		if (t1 - perf_t0 >= 5.0) {
+          			const int n = perf_drawn ? perf_drawn : 1;
+          			dlog("perf: %d drawn (%d partial), %d skipped in %.1f s | per drawn frame: compare %.1f ms, draw %.1f ms, upload %.1f ms, area %.0f%%",
+          			     perf_drawn, perf_partial, perf_skipped, t1 - perf_t0, perf_rec_ms / n, perf_draw_ms / n, perf_up_ms / n, perf_area / n);
+          			perf_t0 = t1;
+          			perf_drawn = perf_skipped = perf_partial = 0;
+          			perf_rec_ms = perf_draw_ms = perf_up_ms = perf_area = 0;
           		}
-          """,
-                  "idle skip loop",
-              )
+          """, "frame loop")
+              s = m.read_text(encoding="utf-8")
+              if "#include <cmath>" not in s:
+                  s = "#include <algorithm>\n#include <cmath>\n" + s
+                  m.write_text(s, encoding="utf-8")
+                  print("~ main.cpp: includes")
 
 
           def main() -> None:
@@ -426,15 +987,14 @@ jobs:
               for f in ("src/render_sdl.h", "src/render_sdl.cpp", "src/main.cpp"):
                   if not (src / f).is_file():
                       die(f"missing {src / f}")
-              patch_header(src)
-              patch_render_cpp(src)
+              replace_renderer(src)
               patch_main(src)
-              print("\nPS4 performance patch applied.")
+              print("\nPS4 performance patch v2 applied.")
 
 
           if __name__ == "__main__":
               main()
-          PYEOF
+          EOF_PY
           python3 - <<'PY'
           from pathlib import Path
           p = Path("build.sh")
